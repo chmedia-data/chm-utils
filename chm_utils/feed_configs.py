@@ -99,36 +99,100 @@ def resolve_variables(obj, portal, variant_id="default", root=None):
         return obj
 
 
-# A variation's segment is the audience it gates, because two variations gating
-# different audiences never take each other's share. `subs` maps onto the
-# condition it replaces, so a labelled and an unlabelled subscriber variation
-# stay in one segment through the migration off conditions, and `all` maps onto
-# the empty one the defaults live in. `nonsubs` has no condition to be written
-# as, and gating on the label alone is the only way to express it.
-COHORT_SEGMENTS = {
-    'all': '',
-    'subs': 'User.IsSubscriber',
-    'nonsubs': 'nonsubs',
+# The cohort hierarchy, each label mapped to its parent. It mirrors the
+# `parent` of every entry in chm-configs `configs/org/cohorts.yml`, and the
+# chm-configs tests fail when the two disagree. Each level splits its parent
+# completely and without overlap, so the leaves partition every request:
+#
+#   all                 every request
+#     loggedin          logged in and has a user id
+#       subs            logged in (with user id), subscriber
+#       nonsubs         logged in (with user id), no subscription
+#     anonymous         everyone else
+#
+# The table lives here and is not read from the registry because these are
+# pure functions without IO, and a new label needs a code change anyway: the
+# api has to learn its predicate (`api/src/cohorts.go` in chm-recommendations)
+# before any config may name it.
+COHORT_PARENTS = {
+    'all': None,
+    'loggedin': 'all',
+    'anonymous': 'all',
+    'subs': 'loggedin',
+    'nonsubs': 'loggedin',
+}
+
+# Variations from before cohort labels gated on raw `conditions`. The two
+# expressions ever used map onto the cohort they became; any other expression
+# keeps a pool of its own.
+LEGACY_CONDITION_COHORTS = {
+    '': 'all',
+    'User.IsSubscriber': 'subs',
 }
 
 
-def variation_segment(variation):
-    """The allocation pool a variation draws its `percent` from."""
-    cohort = variation.get('cohort')
-    if cohort in COHORT_SEGMENTS:
-        return COHORT_SEGMENTS[cohort]
-    return '|'.join(sorted(variation.get('conditions', [])))
+def cohort_leaves(cohort):
+    """The leaf cohorts that make up `cohort`, itself if it has no children.
+
+        cohort_leaves('loggedin') -> {'subs', 'nonsubs'}
+        cohort_leaves('all')      -> {'subs', 'nonsubs', 'anonymous'}
+
+    Raises:
+        ValueError: `cohort` is not in COHORT_PARENTS.
+    """
+    if cohort not in COHORT_PARENTS:
+        raise ValueError(
+            f"Unknown cohort '{cohort}'. Register it in chm-configs "
+            f"configs/org/cohorts.yml and in chm_utils.feed_configs.COHORT_PARENTS."
+        )
+    children = [c for c, parent in COHORT_PARENTS.items() if parent == cohort]
+    if not children:
+        return {cohort}
+    return set().union(*(cohort_leaves(c) for c in children))
+
+
+def variation_pools(variation):
+    """The allocation pools a variation draws its `percent` from.
+
+    A pool is one leaf cohort (`subs`, `nonsubs`, `anonymous`), counted per
+    portal. A variation draws on every leaf its cohort is made of: a `loggedin`
+    experiment draws on `subs` and `nonsubs`, a `subs` variation on `subs`
+    alone, a default (`all`) on all three. A variation without a `cohort`
+    label falls back to its legacy `conditions`.
+
+    Raises:
+        ValueError: the variation names a cohort that is not in COHORT_PARENTS.
+            The api refuses such a variation too, so it is a config error and
+            not an audience to guess.
+    """
+    if 'cohort' in variation:
+        return frozenset(cohort_leaves(variation['cohort']))
+    conditions = '|'.join(sorted(variation.get('conditions', [])))
+    if conditions in LEGACY_CONDITION_COHORTS:
+        return frozenset(cohort_leaves(LEGACY_CONDITION_COHORTS[conditions]))
+    return frozenset([f'conditions:{conditions}'])
 
 
 def get_portal_variant_ids(config, portals):
     """List the `portal:variant_id` combinations a config resolves to.
 
-    Variations are grouped into segments by the audience they gate, their
-    `cohort` label or, while a variation carries no label, their `conditions`;
-    within a segment, experiment variations consume their `percent` and any
-    other type exhausts the segment (it assigns a single variant
-    unconditionally). Variations naming `portals` only apply to those portals;
-    a portal left without any variant falls back to `default`.
+    These are the feed objects scoring computes, so a variant left out here is
+    served as an empty feed to every request the api assigns to it, and a
+    variant listed needlessly only costs compute.
+
+    Every variation draws on the pools of its cohort (see `variation_pools`).
+    The api assigns a request the first variation it matches, so variations
+    are walked in config order, per portal: an experiment variant adds its
+    `percent` to each of its pools, any other type fills them (it assigns its
+    single variant to everyone left in its cohort), and a variation is computed
+    while at least one of its pools has share left. A `subs` variation
+    therefore does not take the share of a later `loggedin` experiment, which
+    still serves `nonsubs`, and a default is kept while any leaf is left over,
+    `anonymous` after a full `loggedin` experiment for instance (DATA-3462).
+    A full `loggedin` experiment listed before a `subs` variation fills `subs`
+    and drops it, as the api would never reach it; chm-configs requires the
+    narrower cohort first. Variations naming `portals` only apply to those
+    portals; a portal left without any variant falls back to `default`.
 
     Supports both the current schema (`type`, plus `variants` for experiments)
     and the legacy one (`variation_type` with a `variant_id` per object).
@@ -149,7 +213,7 @@ def get_portal_variant_ids(config, portals):
                     'variation_type': v['type'],
                     'variant_id': variant_config['id'],
                     'percent': variant_config['percent'],
-                    'segment': variation_segment(v)
+                    'pools': variation_pools(v)
                 }
                 if 'portals' in v:
                     flattened_var['portals'] = v['portals']
@@ -158,7 +222,7 @@ def get_portal_variant_ids(config, portals):
             flattened_var = {
                 'variation_type': v.get('type', v.get('variation_type')),
                 'variant_id': v['variant_id'],
-                'segment': variation_segment(v)
+                'pools': variation_pools(v)
             }
             if 'percent' in v:
                 flattened_var['percent'] = v['percent']
@@ -168,22 +232,23 @@ def get_portal_variant_ids(config, portals):
 
     variations = flattened_variations
 
-    segments = list(set([i['segment'] for i in variations]))
+    pools = set().union(*(i['pools'] for i in variations))
 
     for portal in portals:
-        segment_percs = {i: 0 for i in segments}
+        pool_percs = {i: 0 for i in pools}
         portal_has_variant = False
         for variation in variations:
             is_portal_in_variation = not "portals" in variation or portal in variation.get('portals', [])
-            is_segment_exhausted = segment_percs[variation['segment']] > 99
-            is_required = is_portal_in_variation and not is_segment_exhausted
+            has_share_left = any(pool_percs[p] < 100 for p in variation['pools'])
+            is_required = is_portal_in_variation and has_share_left
             if is_required:
                 portal_variants.append(f'{portal}:{variation["variant_id"]}')
                 portal_has_variant = True
-                if variation["variation_type"] == "experiment":
-                    segment_percs[variation['segment']] += variation['percent']
-                else:
-                    segment_percs[variation['segment']] = 100
+                for p in variation['pools']:
+                    if variation["variation_type"] == "experiment":
+                        pool_percs[p] += variation['percent']
+                    else:
+                        pool_percs[p] = 100
 
         if not portal_has_variant:
             portal_variants.append(f'{portal}:default')
