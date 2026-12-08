@@ -1,6 +1,8 @@
 import pytest
 
 from chm_utils.feed_configs import (
+    COHORT_GROUPS,
+    cohort_groups,
     get_portal_variant_configs,
     get_portal_variant_ids,
     parse_path,
@@ -168,6 +170,140 @@ def test_all_cohort_shares_the_default_pool():
     ]}
 
     assert sorted(get_portal_variant_ids(config, ['p1'])) == ['p1:a_1', 'p1:a_2']
+
+
+# --- cohort groups ------------------------------------------------------------
+
+GROUPS = {'subs', 'registered', 'anonymous'}
+
+
+def test_every_cohort_is_a_set_of_groups_and_all_covers_them():
+    for cohort, groups in COHORT_GROUPS.items():
+        assert groups and groups <= GROUPS, cohort
+    for group in GROUPS:
+        assert COHORT_GROUPS[group] == {group}
+    assert COHORT_GROUPS['all'] == GROUPS
+
+
+@pytest.mark.parametrize("cohort, groups", [
+    ('all', {'subs', 'registered', 'anonymous'}),
+    ('loggedin', {'subs', 'registered'}),
+    ('nonsubs', {'registered', 'anonymous'}),
+    ('anonymous', {'anonymous'}),
+    ('subs', {'subs'}),
+    ('registered', {'registered'}),
+])
+def test_cohort_groups(cohort, groups):
+    assert cohort_groups(cohort) == groups
+
+
+def test_unknown_cohort_is_a_config_error():
+    """The api answers an unknown label with a 500, so it is refused here too."""
+    config = {'variations': [
+        {"type": "segmentation", "cohort": "loggedout", "variant_id": "a_1"},
+        {"type": "default", "cohort": "all", "variant_id": "default"},
+    ]}
+
+    with pytest.raises(ValueError, match="loggedout"):
+        get_portal_variant_ids(config, ['p1'])
+
+
+def test_loggedin_experiment_keeps_the_default():
+    """DATA-3462 through `loggedin`: a full experiment on it leaves `anonymous` to the default."""
+    config = {'variations': [
+        {"type": "experiment", "id": "exp-1", "cohort": "loggedin", "randomize": "user",
+         "variants": [{"id": "a_1", "percent": 50}, {"id": "a_2", "percent": 50}]},
+        {"type": "default", "cohort": "all", "variant_id": "default"},
+    ]}
+
+    assert sorted(get_portal_variant_ids(config, ['p1'])) == ['p1:a_1', 'p1:a_2', 'p1:default']
+
+
+@pytest.mark.parametrize("cohort", ['loggedin', 'nonsubs', 'subs', 'registered', 'anonymous'])
+def test_full_experiment_on_a_cohort_short_of_all_keeps_the_default(cohort):
+    config = {'variations': [
+        {"type": "experiment", "id": "exp-1", "cohort": cohort,
+         "variants": [{"id": "a_1", "percent": 50}, {"id": "a_2", "percent": 50}]},
+        {"type": "default", "cohort": "all", "variant_id": "default"},
+    ]}
+
+    assert sorted(get_portal_variant_ids(config, ['p1'])) == ['p1:a_1', 'p1:a_2', 'p1:default']
+
+
+def test_subs_variation_leaves_a_loggedin_experiment_its_registered_share():
+    config = {'variations': [
+        {"type": "segmentation", "cohort": "subs", "variant_id": "subs"},
+        {"type": "experiment", "id": "exp-1", "cohort": "loggedin", "randomize": "user",
+         "variants": [{"id": "a_1", "percent": 50}, {"id": "a_2", "percent": 50}]},
+        {"type": "default", "cohort": "all", "variant_id": "default"},
+    ]}
+
+    assert sorted(get_portal_variant_ids(config, ['p1'])) == ['p1:a_1', 'p1:a_2', 'p1:default', 'p1:subs']
+
+
+def test_subs_variation_leaves_a_nonsubs_experiment_its_share():
+    config = {'variations': [
+        {"type": "segmentation", "cohort": "subs", "variant_id": "subs"},
+        {"type": "experiment", "id": "exp-1", "cohort": "nonsubs", "randomize": "visitor",
+         "variants": [{"id": "a_1", "percent": 50}, {"id": "a_2", "percent": 50}]},
+        {"type": "default", "cohort": "all", "variant_id": "default"},
+    ]}
+
+    assert sorted(get_portal_variant_ids(config, ['p1'])) == ['p1:a_1', 'p1:a_2', 'p1:subs']
+
+
+def test_full_loggedin_experiment_before_a_subs_variation_drops_it():
+    """Listed after a cohort that contains it, a variation is never reached by the api, so it is not computed."""
+    config = {'variations': [
+        {"type": "experiment", "id": "exp-1", "cohort": "loggedin", "randomize": "user",
+         "variants": [{"id": "a_1", "percent": 50}, {"id": "a_2", "percent": 50}]},
+        {"type": "segmentation", "cohort": "subs", "variant_id": "subs"},
+        {"type": "default", "cohort": "all", "variant_id": "default"},
+    ]}
+
+    assert sorted(get_portal_variant_ids(config, ['p1'])) == ['p1:a_1', 'p1:a_2', 'p1:default']
+
+
+def test_portal_restricted_variation_keeps_its_group_only_where_it_applies():
+    """On p1 the `subs` segmentation does not apply, so the `loggedin` experiment serves subscribers there."""
+    config = {'variations': [
+        {"type": "segmentation", "cohort": "subs", "portals": ["p2"], "variant_id": "subs"},
+        {"type": "experiment", "id": "exp-1", "cohort": "loggedin", "randomize": "user",
+         "portals": ["p1", "p2"],
+         "variants": [{"id": "a_1", "percent": 50}, {"id": "a_2", "percent": 50}]},
+        {"type": "default", "cohort": "all", "variant_id": "default"},
+    ]}
+
+    assert sorted(get_portal_variant_ids(config, ['p1', 'p2'])) == [
+        'p1:a_1', 'p1:a_2', 'p1:default',
+        'p2:a_1', 'p2:a_2', 'p2:default', 'p2:subs',
+    ]
+
+
+@pytest.mark.parametrize("first, second", [('anonymous', 'loggedin'), ('subs', 'nonsubs')])
+def test_disjoint_cohorts_do_not_share_a_pool(first, second):
+    config = {'variations': [
+        {"type": "experiment", "id": "exp-1", "cohort": first,
+         "variants": [{"id": "a_1", "percent": 50}, {"id": "a_2", "percent": 50}]},
+        {"type": "segmentation", "cohort": second, "variant_id": second},
+        {"type": "default", "cohort": "all", "variant_id": "default"},
+    ]}
+
+    assert sorted(get_portal_variant_ids(config, ['p1'])) == ['p1:a_1', 'p1:a_2', f'p1:{second}']
+
+
+def test_default_is_dropped_only_once_every_group_is_taken():
+    config = {'variations': [
+        {"type": "segmentation", "cohort": "subs", "variant_id": "subs"},
+        {"type": "segmentation", "cohort": "registered", "variant_id": "registered"},
+        {"type": "default", "cohort": "all", "variant_id": "default"},
+    ]}
+
+    assert 'p1:default' in get_portal_variant_ids(config, ['p1'])
+
+    config['variations'].insert(2, {"type": "segmentation", "cohort": "anonymous", "variant_id": "anonymous"})
+
+    assert 'p1:default' not in get_portal_variant_ids(config, ['p1'])
 
 
 def test_segment_allocation_is_order_dependent():

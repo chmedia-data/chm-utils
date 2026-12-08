@@ -73,6 +73,16 @@ then the variation's `overrides` are applied by dot-path on top. Overrides are
 read from each entry of a `variants` array, and from the variation itself keyed
 by its `variant_id` for variations that assign a single variant.
 
+Which `portal:variant` combinations exist follows `COHORT_GROUPS`, which maps
+every cohort to the reader groups it covers (`subs`, `registered`,
+`anonymous`; `loggedin` is `subs` and `registered`, `nonsubs` is `registered`
+and `anonymous`) and mirrors `groups` in chm-configs `configs/org/cohorts.yml`.
+Allocation pools are the groups: a variation draws on every group of its
+cohort, in config order, and is kept while one of them has share left. A
+`loggedin` experiment after a `subs` variation still serves `registered`, and a
+default is kept while any group is left. A cohort missing from `COHORT_GROUPS`
+raises `ValueError`, as the api refuses it too.
+
 ## Clients
 ### Snowflake
 A small snowflake wrapper using common environment variables as connection settings and frequently used SQL to pandas DataFrame helper function `get_query_df`:
