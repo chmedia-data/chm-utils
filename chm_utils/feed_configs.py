@@ -99,27 +99,21 @@ def resolve_variables(obj, portal, variant_id="default", root=None):
         return obj
 
 
-# The cohort hierarchy, each label mapped to its parent. It mirrors the
-# `parent` of every entry in chm-configs `configs/org/cohorts.yml`, and the
-# chm-configs tests fail when the two disagree. Each level splits its parent
-# completely and without overlap, so the leaves partition every request:
+# Every request is in exactly one of three reader groups, and a cohort is the
+# set of groups it covers. Mirrors `groups` in chm-configs
+# `configs/org/cohorts.yml` and `cohortPredicates` in the chm-recommendations
+# api; the chm-configs tests fail when the registry and this table disagree.
 #
-#   all                 every request
-#     loggedin          logged in and has a user id
-#       subs            logged in (with user id), subscriber
-#       nonsubs         logged in (with user id), no subscription
-#     anonymous         everyone else
-#
-# The table lives here and is not read from the registry because these are
-# pure functions without IO, and a new label needs a code change anyway: the
-# api has to learn its predicate (`api/src/cohorts.go` in chm-recommendations)
-# before any config may name it.
-COHORT_PARENTS = {
-    'all': None,
-    'loggedin': 'all',
-    'anonymous': 'all',
-    'subs': 'loggedin',
-    'nonsubs': 'loggedin',
+#   subs        logged in with a user id, subscriber
+#   registered  logged in with a user id, no subscription
+#   anonymous   everyone else
+COHORT_GROUPS = {
+    'all': frozenset({'subs', 'registered', 'anonymous'}),
+    'loggedin': frozenset({'subs', 'registered'}),
+    'nonsubs': frozenset({'registered', 'anonymous'}),
+    'subs': frozenset({'subs'}),
+    'registered': frozenset({'registered'}),
+    'anonymous': frozenset({'anonymous'}),
 }
 
 # Variations from before cohort labels gated on raw `conditions`. The two
@@ -131,45 +125,42 @@ LEGACY_CONDITION_COHORTS = {
 }
 
 
-def cohort_leaves(cohort):
-    """The leaf cohorts that make up `cohort`, itself if it has no children.
+def cohort_groups(cohort):
+    """The reader groups `cohort` covers.
 
-        cohort_leaves('loggedin') -> {'subs', 'nonsubs'}
-        cohort_leaves('all')      -> {'subs', 'nonsubs', 'anonymous'}
+        cohort_groups('loggedin') -> {'subs', 'registered'}
+        cohort_groups('nonsubs')  -> {'registered', 'anonymous'}
 
     Raises:
-        ValueError: `cohort` is not in COHORT_PARENTS.
+        ValueError: `cohort` is not in COHORT_GROUPS.
     """
-    if cohort not in COHORT_PARENTS:
+    if cohort not in COHORT_GROUPS:
         raise ValueError(
             f"Unknown cohort '{cohort}'. Register it in chm-configs "
-            f"configs/org/cohorts.yml and in chm_utils.feed_configs.COHORT_PARENTS."
+            f"configs/org/cohorts.yml and in chm_utils.feed_configs.COHORT_GROUPS."
         )
-    children = [c for c, parent in COHORT_PARENTS.items() if parent == cohort]
-    if not children:
-        return {cohort}
-    return set().union(*(cohort_leaves(c) for c in children))
+    return COHORT_GROUPS[cohort]
 
 
 def variation_pools(variation):
     """The allocation pools a variation draws its `percent` from.
 
-    A pool is one leaf cohort (`subs`, `nonsubs`, `anonymous`), counted per
-    portal. A variation draws on every leaf its cohort is made of: a `loggedin`
-    experiment draws on `subs` and `nonsubs`, a `subs` variation on `subs`
-    alone, a default (`all`) on all three. A variation without a `cohort`
-    label falls back to its legacy `conditions`.
+    A pool is one reader group (`subs`, `registered`, `anonymous`), counted
+    per portal. A variation draws on every group its cohort covers: a
+    `loggedin` experiment draws on `subs` and `registered`, a `nonsubs` one on
+    `registered` and `anonymous`, a default (`all`) on all three. A variation
+    without a `cohort` label falls back to its legacy `conditions`.
 
     Raises:
-        ValueError: the variation names a cohort that is not in COHORT_PARENTS.
+        ValueError: the variation names a cohort that is not in COHORT_GROUPS.
             The api refuses such a variation too, so it is a config error and
             not an audience to guess.
     """
     if 'cohort' in variation:
-        return frozenset(cohort_leaves(variation['cohort']))
+        return cohort_groups(variation['cohort'])
     conditions = '|'.join(sorted(variation.get('conditions', [])))
     if conditions in LEGACY_CONDITION_COHORTS:
-        return frozenset(cohort_leaves(LEGACY_CONDITION_COHORTS[conditions]))
+        return cohort_groups(LEGACY_CONDITION_COHORTS[conditions])
     return frozenset([f'conditions:{conditions}'])
 
 
@@ -187,8 +178,9 @@ def get_portal_variant_ids(config, portals):
     single variant to everyone left in its cohort), and a variation is computed
     while at least one of its pools has share left. A `subs` variation
     therefore does not take the share of a later `loggedin` experiment, which
-    still serves `nonsubs`, and a default is kept while any leaf is left over,
-    `anonymous` after a full `loggedin` experiment for instance (DATA-3462).
+    still serves `registered`, and a default is kept while any group is left
+    over, `anonymous` after a full `loggedin` experiment for instance
+    (DATA-3462).
     A full `loggedin` experiment listed before a `subs` variation fills `subs`
     and drops it, as the api would never reach it; chm-configs requires the
     narrower cohort first. Variations naming `portals` only apply to those

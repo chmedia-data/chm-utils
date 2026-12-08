@@ -1,8 +1,8 @@
 import pytest
 
 from chm_utils.feed_configs import (
-    COHORT_PARENTS,
-    cohort_leaves,
+    COHORT_GROUPS,
+    cohort_groups,
     get_portal_variant_configs,
     get_portal_variant_ids,
     parse_path,
@@ -172,29 +172,29 @@ def test_all_cohort_shares_the_default_pool():
     assert sorted(get_portal_variant_ids(config, ['p1'])) == ['p1:a_1', 'p1:a_2']
 
 
-# --- cohort hierarchy --------------------------------------------------------
+# --- cohort groups ------------------------------------------------------------
 
-def test_cohort_parents_form_one_tree_rooted_at_all():
-    roots = [c for c, parent in COHORT_PARENTS.items() if parent is None]
-    assert roots == ['all']
-    for cohort in COHORT_PARENTS:
-        seen = set()
-        while cohort is not None:
-            assert cohort not in seen, f"cycle through {cohort}"
-            seen.add(cohort)
-            cohort = COHORT_PARENTS[cohort]
-        assert 'all' in seen
+GROUPS = {'subs', 'registered', 'anonymous'}
 
 
-@pytest.mark.parametrize("cohort, leaves", [
-    ('all', {'subs', 'nonsubs', 'anonymous'}),
-    ('loggedin', {'subs', 'nonsubs'}),
+def test_every_cohort_is_a_set_of_groups_and_all_covers_them():
+    for cohort, groups in COHORT_GROUPS.items():
+        assert groups and groups <= GROUPS, cohort
+    for group in GROUPS:
+        assert COHORT_GROUPS[group] == {group}
+    assert COHORT_GROUPS['all'] == GROUPS
+
+
+@pytest.mark.parametrize("cohort, groups", [
+    ('all', {'subs', 'registered', 'anonymous'}),
+    ('loggedin', {'subs', 'registered'}),
+    ('nonsubs', {'registered', 'anonymous'}),
     ('anonymous', {'anonymous'}),
     ('subs', {'subs'}),
-    ('nonsubs', {'nonsubs'}),
+    ('registered', {'registered'}),
 ])
-def test_cohort_leaves(cohort, leaves):
-    assert cohort_leaves(cohort) == leaves
+def test_cohort_groups(cohort, groups):
+    assert cohort_groups(cohort) == groups
 
 
 def test_unknown_cohort_is_a_config_error():
@@ -219,8 +219,8 @@ def test_loggedin_experiment_keeps_the_default():
     assert sorted(get_portal_variant_ids(config, ['p1'])) == ['p1:a_1', 'p1:a_2', 'p1:default']
 
 
-@pytest.mark.parametrize("cohort", ['subs', 'nonsubs', 'anonymous'])
-def test_full_experiment_on_a_leaf_keeps_the_default(cohort):
+@pytest.mark.parametrize("cohort", ['loggedin', 'nonsubs', 'subs', 'registered', 'anonymous'])
+def test_full_experiment_on_a_cohort_short_of_all_keeps_the_default(cohort):
     config = {'variations': [
         {"type": "experiment", "id": "exp-1", "cohort": cohort,
          "variants": [{"id": "a_1", "percent": 50}, {"id": "a_2", "percent": 50}]},
@@ -230,8 +230,7 @@ def test_full_experiment_on_a_leaf_keeps_the_default(cohort):
     assert sorted(get_portal_variant_ids(config, ['p1'])) == ['p1:a_1', 'p1:a_2', 'p1:default']
 
 
-def test_subs_variation_leaves_a_loggedin_experiment_its_nonsubs_share():
-    """A child listed first takes its own leaf only; the parent's experiment still serves the rest of it."""
+def test_subs_variation_leaves_a_loggedin_experiment_its_registered_share():
     config = {'variations': [
         {"type": "segmentation", "cohort": "subs", "variant_id": "subs"},
         {"type": "experiment", "id": "exp-1", "cohort": "loggedin", "randomize": "user",
@@ -242,8 +241,19 @@ def test_subs_variation_leaves_a_loggedin_experiment_its_nonsubs_share():
     assert sorted(get_portal_variant_ids(config, ['p1'])) == ['p1:a_1', 'p1:a_2', 'p1:default', 'p1:subs']
 
 
+def test_subs_variation_leaves_a_nonsubs_experiment_its_share():
+    config = {'variations': [
+        {"type": "segmentation", "cohort": "subs", "variant_id": "subs"},
+        {"type": "experiment", "id": "exp-1", "cohort": "nonsubs", "randomize": "visitor",
+         "variants": [{"id": "a_1", "percent": 50}, {"id": "a_2", "percent": 50}]},
+        {"type": "default", "cohort": "all", "variant_id": "default"},
+    ]}
+
+    assert sorted(get_portal_variant_ids(config, ['p1'])) == ['p1:a_1', 'p1:a_2', 'p1:subs']
+
+
 def test_full_loggedin_experiment_before_a_subs_variation_drops_it():
-    """Listed after its parent, a child is never reached by the api, so it is not computed."""
+    """Listed after a cohort that contains it, a variation is never reached by the api, so it is not computed."""
     config = {'variations': [
         {"type": "experiment", "id": "exp-1", "cohort": "loggedin", "randomize": "user",
          "variants": [{"id": "a_1", "percent": 50}, {"id": "a_2", "percent": 50}]},
@@ -254,7 +264,7 @@ def test_full_loggedin_experiment_before_a_subs_variation_drops_it():
     assert sorted(get_portal_variant_ids(config, ['p1'])) == ['p1:a_1', 'p1:a_2', 'p1:default']
 
 
-def test_portal_restricted_child_keeps_its_leaf_only_where_it_applies():
+def test_portal_restricted_variation_keeps_its_group_only_where_it_applies():
     """On p1 the `subs` segmentation does not apply, so the `loggedin` experiment serves subscribers there."""
     config = {'variations': [
         {"type": "segmentation", "cohort": "subs", "portals": ["p2"], "variant_id": "subs"},
@@ -270,22 +280,22 @@ def test_portal_restricted_child_keeps_its_leaf_only_where_it_applies():
     ]
 
 
-def test_siblings_do_not_share_a_pool():
-    """`anonymous` and `loggedin` split `all`, so neither takes the other's share."""
+@pytest.mark.parametrize("first, second", [('anonymous', 'loggedin'), ('subs', 'nonsubs')])
+def test_disjoint_cohorts_do_not_share_a_pool(first, second):
     config = {'variations': [
-        {"type": "experiment", "id": "exp-1", "cohort": "anonymous",
+        {"type": "experiment", "id": "exp-1", "cohort": first,
          "variants": [{"id": "a_1", "percent": 50}, {"id": "a_2", "percent": 50}]},
-        {"type": "segmentation", "cohort": "loggedin", "variant_id": "loggedin"},
+        {"type": "segmentation", "cohort": second, "variant_id": second},
         {"type": "default", "cohort": "all", "variant_id": "default"},
     ]}
 
-    assert sorted(get_portal_variant_ids(config, ['p1'])) == ['p1:a_1', 'p1:a_2', 'p1:loggedin']
+    assert sorted(get_portal_variant_ids(config, ['p1'])) == ['p1:a_1', 'p1:a_2', f'p1:{second}']
 
 
-def test_default_is_dropped_only_once_every_leaf_is_taken():
+def test_default_is_dropped_only_once_every_group_is_taken():
     config = {'variations': [
         {"type": "segmentation", "cohort": "subs", "variant_id": "subs"},
-        {"type": "segmentation", "cohort": "nonsubs", "variant_id": "nonsubs"},
+        {"type": "segmentation", "cohort": "registered", "variant_id": "registered"},
         {"type": "default", "cohort": "all", "variant_id": "default"},
     ]}
 
