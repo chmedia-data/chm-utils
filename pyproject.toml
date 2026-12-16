@@ -10,7 +10,7 @@ dependencies = [
   "PyYAML",
   "requests"
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [
   {name = "Adrian Oesch", email = "helloadrianoesch@chmedia.ch"},
 ]
@@ -28,6 +28,7 @@ redis = [
 auth = [
   "dash>=2.7.0",
   "flask",
+  "PyJWT[crypto]>=2.8",
 ]
 
 [dependency-groups]
