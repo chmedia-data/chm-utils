@@ -10,7 +10,7 @@ dependencies = [
   "PyYAML",
   "requests"
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [
   {name = "Adrian Oesch", email = "helloadrianoesch@chmedia.ch"},
 ]
