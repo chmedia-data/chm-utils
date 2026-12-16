@@ -28,6 +28,7 @@ redis = [
 auth = [
   "dash>=2.7.0",
   "flask",
+  "PyJWT[crypto]>=2.8",
 ]
 
 [dependency-groups]
