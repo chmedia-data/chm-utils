@@ -101,8 +101,11 @@ class Client:
             raise LoginError("invalid id_token") from error
         if not hmac.compare_digest(claims["nonce"], login["nonce"]):
             raise LoginError("nonce mismatch")
+        others = {k: v for k, v in session["logins"].items() if k != request.args["state"]}
         session.clear()
         session.permanent = True
+        if others:
+            session["logins"] = others
         session["user"] = {k: claims.get(k) for k in ("email", "name", "auth_time")}
         return login["next"]
 

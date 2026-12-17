@@ -113,6 +113,9 @@ def login_or_basic_required(f):
 def register_dash(dash,**kwargs):
     @dash.server.before_request
     def dash_auth():
+        # the login's own routes, which a Dash app at / would cover
+        if request.blueprint == "chm_auth_client":
+            return
         url_prefix = dash.config.url_base_pathname
         if url_prefix and request.path.startswith(url_prefix):
             if not is_authorised(**kwargs):

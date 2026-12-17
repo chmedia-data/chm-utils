@@ -4,6 +4,7 @@ from urllib.parse import parse_qs, urlsplit
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from dash import Dash, html
 from flask import Flask
 
 from chm_utils.ext import auth, oidc
@@ -157,10 +158,26 @@ def test_refused_code_and_refused_user(client, chm_auth):
 
 def test_two_tabs_can_log_in(client, chm_auth):
     _, first = start(client, chm_auth, "/page?tab=1")
-    nonce = chm_auth.nonce
-    start(client, chm_auth, "/page?tab=2")
-    chm_auth.nonce = nonce
-    assert finish(client, first).location == f"{SITE}/page?tab=1"
+    _, second = start(client, chm_auth, "/page?tab=2")
+    for query, tab in ((first, 1), (second, 2)):
+        chm_auth.nonce = query["nonce"]
+        assert finish(client, query).location == f"{SITE}/page?tab={tab}"
+        assert finish(client, query).status_code == 400
+        assert get(client, "/page").status_code == 200
+
+
+@pytest.mark.parametrize("prefix", ["/auth", "/dash/auth"])
+def test_login_works_under_a_protected_dash_app(monkeypatch, app, chm_auth, prefix):
+    flask = auth.register_client(Flask("dash-app"), url_prefix=prefix)
+    base = "/" if prefix == "/auth" else "/dash/"
+    dash = Dash("dash-app", server=flask, url_base_pathname=base)
+    dash.layout = html.Div("secret")
+    auth.register_dash(dash)
+    client = flask.test_client()
+    _, query = start(client, chm_auth, base)
+    response = get(client, f"{prefix}/callback", query_string={"state": query["state"], "code": "the-code"})
+    assert response.location == f"{SITE}{base}"
+    assert get(client, base).status_code == 200
 
 
 def test_session_stays_small_with_many_started_logins(client, chm_auth):
