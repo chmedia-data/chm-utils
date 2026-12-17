@@ -124,7 +124,34 @@ def send_response():
     return 'Ok!'
 ```
 
+#### OIDC client
+The way to log users in to a new app. The app is a client of [chm-auth](https://github.com/chmedia-data/chm-auth) and keeps the user in its own session cookie, which no other host receives.
+
+```python
+from flask import Flask
+from chm_utils.ext import auth
+
+flask = auth.register_client(Flask(__name__))
+
+@flask.route('/')
+@auth.login_required
+def send_response():
+    return auth.current_user()['email']
+```
+
+Register the client in chm-auth with `<origin>/auth/callback` as its redirect URI: `just cli register prod my-app --scope "openid email profile" --redirect-uri https://my-app.data.chmedia.ch/auth/callback`.
+
+| Variable | Default |
+|---|---|
+| `AUTH_CLIENT_ID` | required |
+| `AUTH_CLIENT_SECRET` | required, also the source of the session key |
+| `AUTH_ISSUER` | `https://auth.data.chmedia.ch` |
+
+`register_client` sets the app's Flask session config and adds `/auth/login`, `/auth/callback` and `/auth/logout`; `url_prefix` moves them. Link to `/auth/logout`, not to chm-auth: it ends the app's session too. A login lasts one day from the Microsoft login. `current_user()` returns `email`, `name` and `auth_time`. Background requests without a login get a 401 instead of a redirect.
+
 #### Cookie
+The older way: every `chmedia.ch` host receives this cookie and could reuse it, so move apps to the OIDC client.
+
 [chm-auth](https://github.com/chmedia-data/chm-auth) sets a session token cookie (`chmdtoken`) after the Microsoft login: an RS256 JWT with audience `chm-session`. `login_required` verifies it against the issuer's public keys at `{AUTH_ISSUER}/.well-known/jwks.json`, so a service needs no shared secret to authenticate users and cannot mint sessions itself. Users without a valid token are redirected to `AUTH_REDIRECT_URI?next=<current url>`.
 
 | Variable | Default |

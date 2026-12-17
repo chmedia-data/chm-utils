@@ -53,12 +53,26 @@ def _verify(token):
 def current_user():
     """Claims of the verified chm-auth session token (email, name, ...), or None."""
     if "chm_auth_user" not in g:
-        g.chm_auth_user = _verify(request.cookies.get(_cookie_name()))
+        client = current_app.extensions.get("chm_auth_client")
+        g.chm_auth_user = client.user() if client else _verify(request.cookies.get(_cookie_name()))
     return g.chm_auth_user
+
+
+def register_client(flask, url_prefix="/auth"):
+    """Log in as chm-auth's OIDC client AUTH_CLIENT_ID and keep the user in this app's own session cookie.
+
+    The client's redirect URI at chm-auth is `<origin><url_prefix>/callback`.
+    """
+    from chm_utils.ext import oidc
+    oidc.register(flask, url_prefix)
+    return flask
 
 
 def login_redirect():
     """Redirect to the chm-auth login, which returns to the current URL afterwards."""
+    client = current_app.extensions.get("chm_auth_client")
+    if client:
+        return client.login_redirect()
     uri = os.environ["AUTH_REDIRECT_URI"]
     separator = "&" if "?" in uri else "?"
     return redirect(f"{uri}{separator}{urlencode({'next': request.url})}")
